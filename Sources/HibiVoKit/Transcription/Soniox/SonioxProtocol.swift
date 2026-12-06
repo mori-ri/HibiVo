@@ -7,12 +7,19 @@ enum SonioxProtocol {
     static let finalizeMarker = "<fin>"
     static let endMarker = "<end>"
 
+    /// The key goes on the upgrade request; `api_key` in the start message is deprecated (refused from 2027-01-15).
+    /// A rejected key still arrives as an error frame (`error_code` 401) after the socket opens.
+    static func connectionRequest(apiKey: String) -> URLRequest {
+        var request = URLRequest(url: endpoint)
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
     struct Config: Encodable {
         struct Context: Encodable {
             var terms: [String]
         }
 
-        var apiKey: String
         var model: String
         var audioFormat = "pcm_s16le"
         var sampleRate: Int
@@ -23,7 +30,6 @@ enum SonioxProtocol {
         var enableSpeakerDiarization: Bool?
 
         enum CodingKeys: String, CodingKey {
-            case apiKey = "api_key"
             case model
             case audioFormat = "audio_format"
             case sampleRate = "sample_rate"
@@ -99,7 +105,6 @@ enum SonioxProtocol {
         let hints = languageHints(config.language)
         let terms = terms(for: config)
         let payload = Config(
-            apiKey: config.apiKey,
             model: config.model,
             sampleRate: Int(sampleRate),
             languageHints: hints,

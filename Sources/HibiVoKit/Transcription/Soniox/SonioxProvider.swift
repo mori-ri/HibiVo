@@ -67,7 +67,7 @@ actor SonioxSession: MeetingTranscriptionSession {
 
     func start() async {
         guard socket == nil, !isClosed else { return }
-        let socket = urlSession.webSocketTask(with: SonioxProtocol.endpoint)
+        let socket = urlSession.webSocketTask(with: SonioxProtocol.connectionRequest(apiKey: config.apiKey))
         self.socket = socket
         socket.resume()
         receiveTask = Task { await self.receiveLoop(socket) }
