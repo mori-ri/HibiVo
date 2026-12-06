@@ -17,7 +17,7 @@ import Testing
                 apiKey: "k", model: "stt-rt-v6", language: "ja", vocabulary: ["AppSync", "Bedrock"]),
             sampleRate: 16_000)
         let object = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
-        #expect(object["api_key"] as? String == "k")
+        #expect(object["api_key"] == nil)
         #expect(object["model"] as? String == "stt-rt-v6")
         #expect(object["audio_format"] as? String == "pcm_s16le")
         #expect(object["sample_rate"] as? Int == 16_000)
@@ -39,6 +39,12 @@ import Testing
         #expect(terms.count == 200)
         #expect(terms.first == "v0")
         #expect(terms.last == "r49")
+    }
+
+    @Test func connectionRequestSendsKeyAsBearerHeader() {
+        let request = SonioxProtocol.connectionRequest(apiKey: "k")
+        #expect(request.url == SonioxProtocol.endpoint)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer k")
     }
 
     @Test func configOmitsContextWithoutVocabulary() throws {
