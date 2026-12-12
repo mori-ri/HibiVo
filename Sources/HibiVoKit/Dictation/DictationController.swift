@@ -111,7 +111,8 @@ public final class DictationController {
         self.recording?.context.cleanup = contextBuilder.cleanup(for: recording.context.target)
     }
 
-    /// Waits for the current utterance to be fully processed. Used by tests.
+    /// Waits for the current utterance to be fully processed. Used by tests, and to start a meeting
+    /// requested while an utterance was still being processed.
     func waitUntilIdle() async {
         await processing?.value
     }

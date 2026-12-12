@@ -6,43 +6,60 @@ import OSLog
 /// Listens for the global dictation hotkey via a CGEventTap.
 ///
 /// An active (non listen-only) tap is used so the shortcut keystroke itself can be swallowed.
-/// It requires the Accessibility permission. The tap is installed on the main run loop, so the
-/// callback always runs on the main thread.
+/// It requires the Accessibility permission.
+///
+/// The tap runs on a thread of its own rather than the main run loop. The system holds every key
+/// event until an active tap answers, and disables a tap that takes too long. Starting the audio
+/// engine for the dictation that the trigger press begins blocks the main thread for a second or
+/// more with a Bluetooth microphone; a tap on the main thread then timed out, so the M of trigger+M
+/// reached the frontmost app instead and the meeting never started. Actions are handed to the main
+/// actor in the order the keys were pressed.
 @MainActor
 public final class HotkeyMonitor {
-    /// Called with the action and when the key event actually happened, which can be well before the
-    /// callback runs if the main thread was busy (e.g. starting the audio engine).
-    public var onAction: ((HotkeyAction, ContinuousClock.Instant) -> Void)?
+    /// Called on the main actor with the action and when the key event actually happened, which can
+    /// be well before it is handled if the main thread was busy (e.g. starting the audio engine).
+    public var onAction: (@MainActor (HotkeyAction, ContinuousClock.Instant) -> Void)?
 
-    private var interpreter: HotkeyInterpreter
+    private let context: HotkeyTapContext
     private var tap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private var runLoop: HotkeyRunLoop?
     private let log = Logger(subsystem: "io.github.mori-ri.hibivo", category: "hotkey")
 
     public init(trigger: HotkeyTrigger) {
-        interpreter = HotkeyInterpreter(trigger: trigger)
+        context = HotkeyTapContext(interpreter: HotkeyInterpreter(trigger: trigger))
     }
 
     public var isRunning: Bool { tap != nil }
 
     public var trigger: HotkeyTrigger {
-        get { interpreter.trigger }
+        get { context.withInterpreter { $0.trigger } }
         set {
-            interpreter.trigger = newValue
-            interpreter.reset()
+            context.withInterpreter {
+                $0.trigger = newValue
+                $0.reset()
+            }
         }
     }
 
     /// Lets the interpreter know whether Esc should be captured.
     public var isRecording: Bool {
-        get { interpreter.isRecording }
-        set { interpreter.isRecording = newValue }
+        get { context.withInterpreter { $0.isRecording } }
+        set { context.withInterpreter { $0.isRecording = newValue } }
     }
 
     /// Returns false when the tap could not be created (usually missing Accessibility permission).
     @discardableResult
     public func start() -> Bool {
         guard tap == nil else { return true }
+        context.setDeliver { [weak self] action, occurredAt in
+            // The main queue runs blocks in the order they were added, so actions keep the key order.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.onAction?(action, occurredAt)
+                }
+            }
+        }
         let mask: CGEventMask =
             (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
@@ -56,42 +73,123 @@ public final class HotkeyMonitor {
                 options: .defaultTap,
                 eventsOfInterest: mask,
                 callback: hotkeyTapCallback,
-                userInfo: Unmanaged.passUnretained(self).toOpaque()
+                userInfo: Unmanaged.passUnretained(context).toOpaque()
             )
         else {
             log.error("CGEvent.tapCreate failed; Accessibility permission is probably missing")
             return false
         }
+        context.setTap(tap)
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        runLoop = HotkeyRunLoop.start(source)
         CGEvent.tapEnable(tap: tap, enable: true)
         self.tap = tap
-        self.runLoopSource = source
         return true
     }
 
     public func stop() {
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
-        if let runLoopSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes) }
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            // Also removes the source from the tap thread's run loop.
+            CFMachPortInvalidate(tap)
+        }
+        runLoop?.stop()
+        runLoop = nil
         tap = nil
-        runLoopSource = nil
-        interpreter.reset()
+        context.setTap(nil)
+        context.withInterpreter { $0.reset() }
+    }
+}
+
+/// What the tap thread shares with the main actor: the interpreter, the tap to re-enable, and where
+/// actions go. Every field is guarded by `lock`.
+private final class HotkeyTapContext: @unchecked Sendable {
+    private let lock = NSLock()
+    private var interpreter: HotkeyInterpreter
+    private var tap: CFMachPort?
+    private var deliver: (@Sendable (HotkeyAction, ContinuousClock.Instant) -> Void)?
+    private let log = Logger(subsystem: "io.github.mori-ri.hibivo", category: "hotkey")
+
+    init(interpreter: HotkeyInterpreter) {
+        self.interpreter = interpreter
     }
 
-    fileprivate func handle(type: CGEventType, event keyEvent: KeyEvent?, occurredAt: ContinuousClock.Instant) -> Bool {
+    func withInterpreter<R>(_ body: (inout HotkeyInterpreter) -> R) -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&interpreter)
+    }
+
+    func setTap(_ tap: CFMachPort?) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.tap = tap
+    }
+
+    func setDeliver(_ deliver: @escaping @Sendable (HotkeyAction, ContinuousClock.Instant) -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.deliver = deliver
+    }
+
+    /// Runs on the tap thread. Returns whether to swallow the event.
+    func handle(type: CGEventType, event keyEvent: KeyEvent?, occurredAt: ContinuousClock.Instant) -> Bool {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            // The system disables taps that respond slowly. Re-enable and keep the held state: if the
-            // release was missed, the next press/release pair recovers, and recordings are time-capped.
+            // Re-enable and keep the held state: if the release was missed, the next press/release
+            // pair recovers, and recordings are time-capped.
             log.notice("Event tap was disabled (\(type.rawValue)); re-enabling")
+            lock.lock()
+            let tap = self.tap
+            lock.unlock()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return false
         default:
             guard let keyEvent else { return false }
+            lock.lock()
             let output = interpreter.handle(keyEvent)
-            if let action = output.action { onAction?(action, occurredAt) }
+            let deliver = self.deliver
+            lock.unlock()
+            if let action = output.action { deliver?(action, occurredAt) }
             return output.consume
         }
+    }
+}
+
+/// The thread the event tap runs on. Its run loop serves nothing else, so the tap answers at once
+/// however busy the main thread is.
+private final class HotkeyRunLoop: @unchecked Sendable {
+    private let source: CFRunLoopSource
+    private let ready = DispatchSemaphore(value: 0)
+    /// Set once by the thread before `ready` is signalled; read only after that.
+    private var runLoop: CFRunLoop?
+
+    private init(source: CFRunLoopSource) {
+        self.source = source
+    }
+
+    /// Starts the thread and returns once the source is on its run loop.
+    static func start(_ source: CFRunLoopSource) -> HotkeyRunLoop {
+        let loop = HotkeyRunLoop(source: source)
+        let thread = Thread { loop.run() }
+        thread.name = "io.github.mori-ri.hibivo.hotkey"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        loop.ready.wait()
+        return loop
+    }
+
+    private func run() {
+        let current: CFRunLoop = CFRunLoopGetCurrent()
+        CFRunLoopAddSource(current, source, .commonModes)
+        runLoop = current
+        ready.signal()
+        // Returns once the loop is stopped or its source is invalidated.
+        CFRunLoopRun()
+    }
+
+    func stop() {
+        if let runLoop { CFRunLoopStop(runLoop) }
     }
 }
 
@@ -99,7 +197,6 @@ private func hotkeyTapCallback(
     proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, userInfo: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
     guard let userInfo else { return Unmanaged.passUnretained(event) }
-    // Copy the fields out here so nothing non-Sendable crosses into the main actor closure.
     let keyEvent: KeyEvent? =
         switch type {
         case .keyDown, .keyUp, .flagsChanged:
@@ -112,12 +209,8 @@ private func hotkeyTapCallback(
         default: nil
         }
     let occurredAt = keyEvent == nil ? ContinuousClock.now : eventTime(event)
-    let monitorAddress = UInt(bitPattern: userInfo)
-    let consume = MainActor.assumeIsolated {
-        guard let pointer = UnsafeMutableRawPointer(bitPattern: monitorAddress) else { return false }
-        let monitor = Unmanaged<HotkeyMonitor>.fromOpaque(pointer).takeUnretainedValue()
-        return monitor.handle(type: type, event: keyEvent, occurredAt: occurredAt)
-    }
+    let context = Unmanaged<HotkeyTapContext>.fromOpaque(userInfo).takeUnretainedValue()
+    let consume = context.handle(type: type, event: keyEvent, occurredAt: occurredAt)
     return consume ? nil : Unmanaged.passUnretained(event)
 }
 
@@ -141,8 +234,8 @@ private func mediaKeyDown(_ event: CGEvent) -> KeyEvent? {
 
 /// When the key event happened, on the clock the dictation controller measures holds with.
 ///
-/// Events queue up while the main thread is busy, so the callback's own time can be far too late:
-/// a short tap whose release waited behind a slow audio engine start looked like a long hold.
+/// The callback's own time can be later than the key event (when the main thread handled the tap,
+/// a short tap whose release waited behind a slow audio engine start looked like a long hold).
 /// NSEvent's timestamp shares its time base with `systemUptime`, which avoids CGEventTimestamp's
 /// unit differences across architectures.
 private func eventTime(_ event: CGEvent) -> ContinuousClock.Instant {
