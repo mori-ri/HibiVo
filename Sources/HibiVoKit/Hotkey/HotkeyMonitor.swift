@@ -79,8 +79,12 @@ public final class HotkeyMonitor {
             log.error("CGEvent.tapCreate failed; Accessibility permission is probably missing")
             return false
         }
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            log.error("Couldn't create the run loop source for the event tap")
+            CFMachPortInvalidate(tap)
+            return false
+        }
         context.setTap(tap)
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         runLoop = HotkeyRunLoop.start(source)
         CGEvent.tapEnable(tap: tap, enable: true)
         self.tap = tap
