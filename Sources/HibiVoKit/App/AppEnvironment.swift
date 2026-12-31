@@ -29,6 +29,8 @@ public final class AppEnvironment {
     private let hud: HUDController
     public let meetingNotes: MeetingNotesPanelController
     private var permissionPollTask: Task<Void, Never>?
+    /// trigger+M pressed while a dictation was still being processed.
+    private var pendingMeetingStart: Task<Void, Never>?
     private var sleepObservers: [NSObjectProtocol] = []
     private let network = NWPathMonitor()
     private var wasOnline: Bool?
@@ -117,22 +119,41 @@ public final class AppEnvironment {
             onStopMeeting: { meeting.stop() },
             onToggleMeetingNotes: { meetingNotes.toggle() })
 
-        hotkey.onAction = { action, occurredAt in
-            // Handle outside the tap callback: starting the audio engine can take a while (Bluetooth
-            // mics), and a slow callback makes the system disable the event tap.
-            Task { @MainActor in
-                if meeting.isActive {
-                    meeting.handle(action, at: occurredAt)
-                } else if action == .meeting {
-                    // The trigger press already began a dictation; drop it and record the meeting instead.
-                    dictation.handle(action, at: occurredAt)
-                    meeting.start()
-                } else {
-                    dictation.handle(action, at: occurredAt)
-                }
-            }
+        hotkey.onAction = { [weak self] action, occurredAt in
+            self?.handleHotkey(action, at: occurredAt)
         }
         observeRecording()
+    }
+
+    /// Routes a hotkey action: to the meeting while one runs, otherwise to dictation.
+    private func handleHotkey(_ action: HotkeyAction, at occurredAt: ContinuousClock.Instant) {
+        if meeting.isActive {
+            meeting.handle(action, at: occurredAt)
+        } else if action == .meeting {
+            // The trigger press already began a dictation; drop it and record the meeting instead.
+            dictation.handle(action, at: occurredAt)
+            startMeeting()
+        } else {
+            dictation.handle(action, at: occurredAt)
+        }
+    }
+
+    /// Starts a meeting, once the previous dictation has been pasted if it is still being processed.
+    /// The meeting can't start while it is (the two share the HUD's phase), and trigger+M pressed
+    /// right after a dictation used to be dropped without a word.
+    private func startMeeting() {
+        guard state.phase == .processing else {
+            meeting.start()
+            return
+        }
+        guard pendingMeetingStart == nil else { return }
+        log.info("Meeting starts once the dictation being processed is done")
+        pendingMeetingStart = Task { [weak self] in
+            guard let self else { return }
+            await self.dictation.waitUntilIdle()
+            self.pendingMeetingStart = nil
+            self.meeting.start()
+        }
     }
 
     /// Keeps Esc capture in sync with the phase, including stops the hotkey didn't cause

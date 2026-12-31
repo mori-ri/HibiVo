@@ -48,13 +48,13 @@ scripts/lint.sh                         # swift-format lint --strict (CI でも�
 
 **音声入力フロー**(`Dictation/DictationController.swift`、`@MainActor` のステートマシン: idle → recording → processing → idle/error):
 
-1. `HotkeyMonitor` がメインランループ上でアクティブな CGEventTap を動かす。判定ロジックは純粋関数的な `HotkeyInterpreter`。修飾キーのトリガーはデバイス依存のフラグビットを使い、左右のキーを区別する。押し始めに他キーと同時押しした場合や Esc でキャンセル。押すと録音開始、録音中に押すと終了。`holdThreshold`(0.4 秒)以上押し続けて離した場合は離した時点で終了し(プッシュトゥトーク)、それより短ければ次に押すまで録音を続ける。
+1. `HotkeyMonitor` が専用スレッドのランループ上でアクティブな CGEventTap を動かし、アクションはキーの順にメインキューへ渡す。判定ロジックは純粋関数的な `HotkeyInterpreter`。修飾キーのトリガーはデバイス依存のフラグビットを使い、左右のキーを区別する。押し始めに他キーと同時押しした場合や Esc でキャンセル。押すと録音開始、録音中に押すと終了。`holdThreshold`(0.4 秒)以上押し続けて離した場合は離した時点で終了し(プッシュトゥトーク)、それより短ければ次に押すまで録音を続ける。
 2. 録音開始時、`DictationContextBuilder.make(target:)` がこの発話に必要なものをすべて `DictationContext` に固定する: 対象アプリ、STT 設定とキー、そのアプリの整形モード、認証情報付きの整形プロバイダ、語彙。発話中に設定が変わっても混ざらない。
 3. `AudioCaptureService`(録音ごとに新しい AVAudioEngine)が PCM16 モノラルのチャンクを `AsyncStream<AudioChunk>` として流す。ポンプタスクが発話中にそれを STT セッションへ転送する。
 4. 録音終了時: 250 ms 未満で止めた場合(誤ったダブルタップ)はキャンセル、無音(ピーク RMS が閾値未満)はアップロードをスキップ。最前面のアプリが開始時と違えば、貼り付け先をそのアプリに変え、整形モードも開始時に固定した `AppModeTable` から引き直す(読みながら話し始め、返信欄に移ってから止める使い方のため)。HibiVo 自身が最前面なら開始時のアプリのまま。その後 `session.finish()`、`VocabularyReplacer`、`CleanupCoordinator.run`、`TextInsertionService.insert`、`HistoryStore.append` の順に実行する。
 
 **ミーティングモード**(`Meeting/MeetingController.swift`): トリガー + M(`HotkeyAction.meeting`)で開始し、トリガーの素早い 2 回押しかトリガー + M で終了する。判定は純粋関数的な `MeetingStopGesture`(1 回の押下が 0.4 秒以内、2 回目の押し始めが 1 回目を離してから 0.5 秒以内)。長押し・`.interrupted`・Esc が挟まると数え直す(Fn + ← や Fn + 音量キーで誤って終了しないため)。音量・明るさなどのメディアキーは NX_SYSDEFINED で届くため、`HotkeyMonitor` がそれもタップし、トリガーを押している間なら `.interrupted` にする。
-- `AppEnvironment` は、ミーティング中は操作を `MeetingController` に回す。開始時は、トリガーの押下で始まった音声入力をキャンセルしてから開始する。
+- `AppEnvironment` は、ミーティング中は操作を `MeetingController` に回す。開始時は、トリガーの押下で始まった音声入力をキャンセルしてから開始する。前の音声入力がまだ処理中(文字起こし・整形・貼り付け)なら、それが終わってから開始する(以前は黙って無視していた)。
 - 音声は、マイクと、設定で有効なときはシステム音声(`SystemAudioCaptureService`)。システム音声は Core Audio の process tap(macOS 14.2 以降)を private なアグリゲートデバイスに入れて IO proc で読む。必要なのは「システムオーディオ録音」の権限だけで、拒否されていても例外は出ず、無音が届く。
 - 2 つの音源は `PCMMixer` で 1 本の PCM16 にミックスし、1 つの STT セッションに送る(料金は 1 本分)。片方が止まったときは、300 ms を超えた分を無音で埋めて送る。送信は 1 本のキューで順序を保つ。
 - STT は設定(`meetingTranscriptionProviderID`、音声入力とは別)で選ぶ `MeetingTranscriber`(プロバイダと、あれば終了後用の `MeetingFileTranscriber`)。開始時に固定する。macOS 標準は話者を区別せず、終了後モードもない(常にリアルタイム)。Soniox は話者識別(`enable_speaker_diarization`)を有効にする。辞書は音声入力と同じく、表記と読み(`readings`)をヒントとして渡す(非同期の場合も同じ)。`SonioxSession` は話者識別が有効なときだけ `events` にトークンを流し、文字列は溜めない。
@@ -112,8 +112,8 @@ scripts/lint.sh                         # swift-format lint --strict (CI でも�
 ## 過去に問題になった並行性ルール
 
 - AVAudioEngine のタップブロックは `nonisolated` なコンテキストで作ること(`AudioCaptureService.makeTapBlock`)。`@MainActor` メソッド内で作ったクロージャは、Swift 6 ではリアルタイム音声スレッド上でトラップする。
-- CGEventTap の C コールバックは、`MainActor.assumeIsolated` の前にイベントのフィールドを Sendable な `KeyEvent` にコピーする。
-- ホットキーのアクションはタップコールバックの外、`Task { @MainActor }` で処理する。コールバックが遅い(Bluetooth マイクでのエンジン起動など)と macOS がタップを無効化してしまう。
+- CGEventTap の C コールバックはタップのスレッドで動くので、メインアクターの状態に触れない。イベントのフィールドは Sendable な `KeyEvent` にコピーしてから扱う。
+- CGEventTap はメインスレッドで動かさない(`HotkeyMonitor` の専用スレッド)。アクティブなタップはキーイベントを応答まで止めるので、メインスレッドが塞がる(Bluetooth マイクでのエンジン起動など)とタップがタイムアウトで無効化され、その間のキーがタップを素通りする。トリガーを押して始まった音声入力のエンジン起動中にトリガー + M の M が取りこぼされ、ミーティングが始まらないことがあった。インタープリタの状態はロックで守り、アクションは `DispatchQueue.main.async` で順序を保ってメインアクターに渡す。
 - 押し続けた時間は、処理した時刻ではなくキーイベントが起きた時刻(`HotkeyMonitor` が `NSEvent.timestamp` から求める)で測る。音声エンジンの起動中は離したイベントが待たされるため、処理時刻で測るとショートタップが長押しと判定されて録音がすぐ止まる。
 - `DictationController.waitUntilIdle()` は実行中の processing / cancel タスクを await する。テストでは sleep の代わりにこれを使う。
 
